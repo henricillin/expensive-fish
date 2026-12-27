@@ -1,132 +1,94 @@
-import { STORE_CATEGORIES, getAll, getById, put, add, remove, countStore } from "./db.js";
-import { normalizeIconName, FOOD_DRINK_ICONS } from "./icons.js";
-
-export const CATEGORY_COLORS = [
-  "#ff6b35", "#f5a524", "#2ec4b6", "#3a86ff",
-  "#8338ec", "#e63946", "#06d6a0", "#118ab2",
-  "#fb8500", "#f15bb5", "#7f8c5c", "#9c6644",
-];
+import { STORE_CATEGORIES, STORE_EXPENSES, getAll, getById, put, add, remove, countStore, replaceStores } from "./db.js";
 
 export const DEFAULT_CATEGORIES = [
-  { id: "food", name: "食物", icon: "utensils", color: "#ff6b35", ratable: true, isDefault: true, order: 0 },
-  { id: "drinks", name: "飲料", icon: "cup", color: "#f5a524", ratable: true, isDefault: true, order: 1 },
+  { id: "food", name: "飲食", icon: "utensils", color: "#ff6b35", ratable: true, isDefault: true, order: 0, merged: true },
+  { id: "entertainment", name: "娛樂", icon: "tag", color: "#f5a524", ratable: false, isDefault: true, order: 1 },
   { id: "daily", name: "生活用品", icon: "bottle", color: "#2ec4b6", ratable: false, isDefault: true, order: 2 },
   { id: "transport", name: "交通", icon: "bus", color: "#3a86ff", ratable: false, isDefault: true, order: 3 },
 ];
 
-export const FALLBACK_CATEGORY = { name: "未分類", icon: "tag", color: "#9a9086", ratable: false };
+/* 舊版分成「食物」和「飲料」，現在合併成「飲食」，第二格換成「娛樂」。
+   飲料的舊記錄要跟著搬到飲食，不然拿鐵會變成娛樂；原本的分類留在 oldCategoryId。
+   自己改過名字的分類不動。做過一次會在 food 記上 merged，不會重做。 */
+export async function mergeFoodAndDrinks() {
+  const categories = await getAll(STORE_CATEGORIES);
+  const food = categories.find((c) => c.id === "food");
+  if (!food || food.merged || food.name !== "食物") return;
 
-export async function seedDefaultCategoriesIfEmpty() {
-  const count = await countStore(STORE_CATEGORIES);
-  if (count > 0) return;
+  const drinks = categories.find((c) => c.id === "drinks" && c.name === "飲料");
+  const renamed = { ...food, name: "飲食", merged: true };
+  if (!drinks) return put(STORE_CATEGORIES, renamed);
+
+  const fun = categories.find((c) => c.name === "娛樂") || { ...DEFAULT_CATEGORIES[1], createdAt: Date.now() };
+  const others = categories.filter((c) => ![food.id, drinks.id, fun.id].includes(c.id));
+  const expenses = await getAll(STORE_EXPENSES);
+  await replaceStores({
+    [STORE_CATEGORIES]: [renamed, { ...fun, order: drinks.order }, ...others],
+    [STORE_EXPENSES]: expenses.map((e) =>
+      e.categoryId === drinks.id ? { ...e, categoryId: food.id, oldCategoryId: drinks.id } : e
+    ),
+  });
+}
+
+export async function prepareCategories() {
+  if ((await countStore(STORE_CATEGORIES)) > 0) return mergeFoodAndDrinks();
   for (const cat of DEFAULT_CATEGORIES) {
     await add(STORE_CATEGORIES, { ...cat, createdAt: Date.now() });
   }
 }
 
-/* Older data stored emoji icons and had no colour / rating flag — fill those in once. */
-export async function migrateCategories() {
-  const all = await getAll(STORE_CATEGORIES);
-  const sorted = all.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  for (let i = 0; i < sorted.length; i++) {
-    const cat = sorted[i];
-    const iconName = normalizeIconName(cat.icon);
-    const needsIcon = cat.icon !== iconName;
-    const needsColor = !cat.color;
-    const needsRatable = typeof cat.ratable !== "boolean";
-    if (!needsIcon && !needsColor && !needsRatable) continue;
-    await put(STORE_CATEGORIES, {
-      ...cat,
-      icon: iconName,
-      color: cat.color || CATEGORY_COLORS[i % CATEGORY_COLORS.length],
-      ratable: typeof cat.ratable === "boolean" ? cat.ratable : FOOD_DRINK_ICONS.has(iconName),
-    });
-  }
-}
-
+/* texture 是礦石紋理的編號，跟著 order 走。刪掉別的分類不會讓它變樣。
+   以前同步過的資料可能有重複的 order，後面那個改用下一個沒人用的編號。 */
 export async function listCategories() {
   const all = await getAll(STORE_CATEGORIES);
+  const taken = new Set(all.map((c) => c.order));
+  const used = new Set();
+  let spare = 0;
   return all
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-    .map((c, i) => ({
-      ...c,
-      icon: normalizeIconName(c.icon),
-      color: c.color || CATEGORY_COLORS[i % CATEGORY_COLORS.length],
-      ratable: Boolean(c.ratable),
-    }));
+    .map((c) => {
+      let texture = c.order;
+      if (texture == null || used.has(texture)) {
+        while (taken.has(spare)) spare++;
+        texture = spare++;
+      }
+      used.add(texture);
+      return { ...c, texture };
+    });
 }
 
-/* id -> category, with a safe fallback for expenses whose category was deleted. */
-export async function categoryMap() {
-  const cats = await listCategories();
-  const map = Object.fromEntries(cats.map((c) => [c.id, c]));
-  return { cats, map, get: (id) => map[id] || { id, ...FALLBACK_CATEGORY } };
+/* 分類被刪掉的舊記錄歸在這裡。 */
+export const uncategorized = (id) => ({ id, name: "未分類", texture: -1, missing: true });
+
+export async function categoryLookup() {
+  const list = await listCategories();
+  const map = new Map(list.map((c) => [c.id, c]));
+  return { list, get: (id) => map.get(id) || uncategorized(id) };
 }
 
-export async function getCategory(id) {
-  return getById(STORE_CATEGORIES, id);
-}
-
-function slugify(name) {
-  const base = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9一-鿿]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return (base || "cat") + "-" + Math.random().toString(36).slice(2, 7);
-}
-
-export async function createCategory({ name, icon, color, ratable }) {
+export async function createCategory(name) {
   const all = await listCategories();
-  const maxOrder = all.reduce((m, c) => Math.max(m, c.order ?? 0), -1);
   const category = {
-    id: slugify(name),
-    name: name.trim(),
-    icon: normalizeIconName(icon),
-    color: color || CATEGORY_COLORS[all.length % CATEGORY_COLORS.length],
-    ratable: Boolean(ratable),
+    id: `cat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    name,
+    icon: "tag",
+    color: "#9a9086",
+    ratable: false,
     isDefault: false,
-    order: maxOrder + 1,
+    order: all.reduce((m, c) => Math.max(m, c.order ?? 0), -1) + 1,
     createdAt: Date.now(),
   };
   await add(STORE_CATEGORIES, category);
   return category;
 }
 
-/* 共享方案裡別人用的分類，本機沒有就照著補一份（id 沿用對方的）。
-   不補的話那些花費在這裡全都會變成「未分類」，月結算也歸不了類。
-   已經有同一個 id 就不動——本機自己改過的名字和顏色比較重要。 */
-export async function createCategoryFrom(id, meta) {
-  if (!id || (await getCategory(id))) return null;
-  const all = await listCategories();
-  const maxOrder = all.reduce((m, c) => Math.max(m, c.order ?? 0), -1);
-  const category = {
-    id,
-    name: (meta?.name || "共享分類").slice(0, 20),
-    icon: normalizeIconName(meta?.icon),
-    color: meta?.color || CATEGORY_COLORS[all.length % CATEGORY_COLORS.length],
-    ratable: Boolean(meta?.ratable),
-    isDefault: false,
-    order: maxOrder + 1,
-    createdAt: Date.now(),
-  };
-  await add(STORE_CATEGORIES, category);
-  return category;
-}
-
-export async function updateCategory(id, changes) {
-  const existing = await getCategory(id);
-  if (!existing) throw new Error("Category not found");
-  const updated = { ...existing, ...changes };
-  if (changes.icon) updated.icon = normalizeIconName(changes.icon);
-  await put(STORE_CATEGORIES, updated);
-  return updated;
+export async function renameCategory(id, name) {
+  const existing = await getById(STORE_CATEGORIES, id);
+  if (!existing) throw new Error("找不到這個分類");
+  await put(STORE_CATEGORIES, { ...existing, name });
 }
 
 export async function deleteCategory(id) {
-  const all = await listCategories();
-  if (all.length <= 1) {
-    throw new Error("至少要保留一個分類");
-  }
+  if ((await countStore(STORE_CATEGORIES)) <= 1) throw new Error("至少要保留一個分類");
   await remove(STORE_CATEGORIES, id);
 }

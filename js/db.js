@@ -15,7 +15,8 @@ export const STORE_PACKING_ITEMS = "packingItems";
    值是壓縮過的 Blob，刻意跟 expenses 分開存——不然每次列支出都會把照片一起讀進記憶體。 */
 export const STORE_RECEIPTS = "receipts";
 
-/* v6：雲端同步用的兩個 store。
+/* v6：雲端同步用的兩個 store。同步功能已經拿掉，store 和欄位留著，
+   舊資料才不用搬家，之後想接回來也接得上。
    syncMeta 放游標和帳號資訊，syncQueue 是「還沒上傳的變更」。 */
 export const STORE_SYNC_META = "syncMeta";
 export const STORE_SYNC_QUEUE = "syncQueue";
@@ -36,7 +37,6 @@ export const SYNCABLE_STORES = {
   [STORE_PACKING_ITEMS]: "field",
 };
 
-export const SYNCABLE_STORE_NAMES = Object.keys(SYNCABLE_STORES);
 
 let dbPromise = null;
 
@@ -239,16 +239,6 @@ export async function getById(storeName, id) {
   return tx(storeName, "readonly", (store) => reqToPromise(store.get(id)));
 }
 
-export async function getAllByIndex(storeName, indexName, query) {
-  return tx(storeName, "readonly", (store) =>
-    reqToPromise(store.index(indexName).getAll(query))
-  );
-}
-
-export async function getAllKeys(storeName) {
-  return tx(storeName, "readonly", (store) => reqToPromise(store.getAllKeys()));
-}
-
 export async function countStore(storeName) {
   return tx(storeName, "readonly", (store) => reqToPromise(store.count()));
 }
@@ -275,12 +265,6 @@ function enqueue(queueStore, collection, uid, deleted, updatedAt) {
   });
 }
 
-/* 有東西要上傳時吼一聲，sync.js 接到才知道該排一次同步。
-   走 window 事件而不是直接 import，db.js 才不會反過來依賴 sync.js。 */
-function notifyDirty() {
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("sync:dirty"));
-}
-
 export async function put(storeName, value) {
   if (!SYNCABLE_STORES[storeName]) {
     return tx(storeName, "readwrite", (store) => reqToPromise(store.put(value)));
@@ -290,7 +274,6 @@ export async function put(storeName, value) {
     enqueue(stores[STORE_SYNC_QUEUE], storeName, record.uid, false, record.updatedAt);
     return reqToPromise(stores[storeName].put(record));
   });
-  notifyDirty();
   return result;
 }
 
@@ -303,7 +286,6 @@ export async function add(storeName, value) {
     enqueue(stores[STORE_SYNC_QUEUE], storeName, record.uid, false, record.updatedAt);
     return reqToPromise(stores[storeName].add(record));
   });
-  notifyDirty();
   return result;
 }
 
@@ -319,116 +301,29 @@ export async function remove(storeName, id) {
     if (uid) enqueue(stores[STORE_SYNC_QUEUE], storeName, uid, true, Date.now());
     return reqToPromise(stores[storeName].delete(id));
   });
-  notifyDirty();
   return result;
 }
 
-/* 匯入備份會先清空。清掉的每一筆都要留一個墓碑，
-   不然雲端那份會在下次同步時把它們全部倒回來。 */
-export async function clearStore(storeName) {
-  if (!SYNCABLE_STORES[storeName]) {
-    return tx(storeName, "readwrite", (store) => reqToPromise(store.clear()));
-  }
-  const result = await tx([storeName, STORE_SYNC_QUEUE], "readwrite", async (stores) => {
-    const all = await reqToPromise(stores[storeName].getAll());
-    const now = Date.now();
-    for (const value of all) {
-      const uid = value.uid || (SYNCABLE_STORES[storeName] === "id" ? value.id : null);
-      if (uid) enqueue(stores[STORE_SYNC_QUEUE], storeName, uid, true, now);
-    }
-    return reqToPromise(stores[storeName].clear());
-  });
-  notifyDirty();
-  return result;
-}
-
-/* ---- 同步專用：不重新排隊的寫入 ----
-   從伺服器拉回來的東西再排一次隊就會來回彈，所以套用時走這幾支。 */
-
-export async function rawPut(storeName, value) {
-  return tx(storeName, "readwrite", (store) => reqToPromise(store.put(value)));
-}
-
-export async function rawAdd(storeName, value) {
-  return tx(storeName, "readwrite", (store) => reqToPromise(store.add(value)));
-}
-
-export async function rawRemove(storeName, id) {
-  return tx(storeName, "readwrite", (store) => reqToPromise(store.delete(id)));
-}
-
-export async function findByUid(storeName, uid) {
-  if (SYNCABLE_STORES[storeName] === "id") return getById(storeName, uid);
-  return tx(storeName, "readonly", (store) => reqToPromise(store.index("uid").get(uid)));
-}
-
-/* ---- 同步佇列與中繼資料 ---- */
-
-export async function listQueue() {
-  return getAll(STORE_SYNC_QUEUE);
-}
-
-export async function queueCount() {
-  return countStore(STORE_SYNC_QUEUE);
-}
-
-/* 只刪掉「跟送出去時一模一樣」的那些。同步進行中使用者又改了一筆的話，
-   stamp 會不一樣，那筆就留著等下一輪。 */
-export async function clearQueueEntries(entries) {
-  if (!entries.length) return 0;
-  return tx(STORE_SYNC_QUEUE, "readwrite", async (store) => {
-    let removed = 0;
-    for (const entry of entries) {
-      const current = await reqToPromise(store.get(entry.key));
-      if (current && current.stamp === entry.stamp) {
-        await reqToPromise(store.delete(entry.key));
-        removed++;
+/* 還原備份：清空和寫入包在同一筆交易裡，任何一筆寫不進去就整個取消，
+   原本的資料原封不動。contents 是 { store 名字: 記錄陣列 }。 */
+export async function replaceStores(contents) {
+  const names = Object.keys(contents);
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([...names, STORE_SYNC_QUEUE], "readwrite");
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error || new Error("備份檔有寫不進去的資料"));
+    /* 舊佇列對應的是舊資料，換了一批就不算數了。 */
+    transaction.objectStore(STORE_SYNC_QUEUE).clear();
+    try {
+      for (const name of names) {
+        const store = transaction.objectStore(name);
+        store.clear();
+        for (const value of contents[name]) store.put(stampForWrite(name, value));
       }
+    } catch (err) {
+      transaction.onabort = () => reject(err);
+      transaction.abort();
     }
-    return removed;
   });
-}
-
-/* 換帳號、或第一次登入時用：把本機所有資料重新排進佇列，整批上傳一次。
-   順便補上漏掉 uid／updatedAt 的資料——升級時的 migration 有機會漏掉
-   （例如同一次升級裡才剛被建出來的 store），這裡當作最後一道保險。 */
-export async function enqueueAll() {
-  for (const storeName of SYNCABLE_STORE_NAMES) {
-    const mode = SYNCABLE_STORES[storeName];
-    await tx([storeName, STORE_SYNC_QUEUE], "readwrite", async (stores) => {
-      const all = await reqToPromise(stores[storeName].getAll());
-      for (const value of all) {
-        const uid = value.uid || (mode === "id" ? value.id : uuid());
-        const updatedAt = value.updatedAt || value.createdAt || Date.now();
-        if (value.uid !== uid || value.updatedAt !== updatedAt) {
-          await reqToPromise(stores[storeName].put({ ...value, uid, updatedAt }));
-        }
-        enqueue(stores[STORE_SYNC_QUEUE], storeName, uid, false, updatedAt);
-      }
-    });
-  }
-  notifyDirty();
-}
-
-/* 不管 stamp 直接把這幾筆從佇列拿掉。第一次登入舊帳號時用：
-   雲端那份說了算，本機排隊等著上傳的同一筆就不必送了。 */
-export async function removeQueueKeys(keys) {
-  if (!keys.length) return 0;
-  return tx(STORE_SYNC_QUEUE, "readwrite", async (store) => {
-    for (const key of keys) await reqToPromise(store.delete(key));
-    return keys.length;
-  });
-}
-
-export async function clearQueue() {
-  return tx(STORE_SYNC_QUEUE, "readwrite", (store) => reqToPromise(store.clear()));
-}
-
-export async function getMeta(key, fallback = null) {
-  const row = await getById(STORE_SYNC_META, key);
-  return row === undefined ? fallback : row.value;
-}
-
-export async function setMeta(key, value) {
-  return tx(STORE_SYNC_META, "readwrite", (store) => reqToPromise(store.put({ key, value })));
 }
