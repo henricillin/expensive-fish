@@ -1,5 +1,5 @@
 /* 改了任何 App 檔案都要把版本號加一，手機才會拿到新版。 */
-const CACHE_VERSION = "expense-tracker-v16";
+const CACHE_VERSION = "expense-tracker-v17";
 
 const FILES = [
   "./index.html",
